@@ -46,6 +46,7 @@ class OverlayService : Service() {
         private const val CH = "s2v"
         private const val NID = 0x52
         private const val TAG = "S2V"
+        private const val SCALE = 4
     }
 
     private lateinit var wm: WindowManager
@@ -69,6 +70,7 @@ class OverlayService : Service() {
     private var frameHandler: Handler? = null
 
     private var lastFrame = 0L
+    private var lastPreview = 0L
     private var frames = 0L
     private var boxes: List<Pair<Vision.Box, Long>> = emptyList()
 
@@ -152,8 +154,8 @@ class OverlayService : Service() {
         val m = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(m)
-        imgW = m.widthPixels
-        imgH = m.heightPixels
+        imgW = (m.widthPixels / SCALE).coerceAtLeast(16)
+        imgH = (m.heightPixels / SCALE).coerceAtLeast(16)
 
         if (imgThread == null) {
             imgThread = HandlerThread("s2v-frames").also { it.start() }
@@ -185,8 +187,8 @@ class OverlayService : Service() {
         val m = DisplayMetrics()
         @Suppress("DEPRECATION")
         wm.defaultDisplay.getRealMetrics(m)
-        val newW = m.widthPixels
-        val newH = m.heightPixels
+        val newW = (m.widthPixels / SCALE).coerceAtLeast(16)
+        val newH = (m.heightPixels / SCALE).coerceAtLeast(16)
 
         runCatching {
             reader?.setOnImageAvailableListener(null, null)
@@ -211,15 +213,25 @@ class OverlayService : Service() {
         val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
         try {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastFrame < prefs.getInt("interval", 60)) return
+            if (now - lastFrame < prefs.getInt("interval", 33)) return
             lastFrame = now
 
             val bmp = toBitmap(img)
             frames++
 
-            if (frames == 1L || frames % 60L == 0L) {
-                val preview = Bitmap.createScaledBitmap(bmp, 240, 135, true)
-                saveFrame(bmp)
+            if (frames == 1L) {
+                val copy = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                Thread {
+                    runCatching { saveFrame(copy) }
+                    copy.recycle()
+                }.start()
+            }
+
+            if (now - lastPreview >= 120L || frames == 1L) {
+                lastPreview = now
+                val pw = 180
+                val ph = (pw * bmp.height / bmp.width).coerceAtLeast(1)
+                val preview = Bitmap.createScaledBitmap(bmp, pw, ph, true)
                 main.post { previewView?.setImageBitmap(preview) }
             }
 
@@ -227,7 +239,7 @@ class OverlayService : Service() {
             try {
                 found = Vision.detect(
                     bmp,
-                    prefs.getInt("minArea", 400).toDouble(),
+                    prefs.getInt("minArea", 20).toDouble(),
                     prefs.getInt("hMin", 0),
                     prefs.getInt("hMax", 180),
                     prefs.getInt("sMin", 120),
@@ -239,12 +251,15 @@ class OverlayService : Service() {
                 bmp.recycle()
             }
 
-            if (frames <= 3L || frames % 60L == 0L) {
-                setStatus("frame=$frames ${img.width}x${img.height} boxes=${found.size}")
+            if (frames <= 3L || frames % 30L == 0L) {
+                setStatus("f=$frames ${img.width}x${img.height} b=${found.size}")
             }
 
             boxes = found.map { it to now }
-            main.post { esp?.invalidate() }
+            main.post {
+                esp?.boxes = found
+                esp?.invalidate()
+            }
         } catch (t: Throwable) {
             setStatus("frame err: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
@@ -271,22 +286,20 @@ class OverlayService : Service() {
 
     private fun saveFrame(bmp: Bitmap) {
         if (Build.VERSION.SDK_INT < 29) return
-        runCatching {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "frame.png")
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/S2Vision")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return
-            contentResolver.openOutputStream(uri)?.use {
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
-            }
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            contentResolver.update(uri, values, null, null)
-        }.onFailure { Log.e(TAG, "saveFrame err", it) }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "frame.png")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/S2Vision")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return
+        contentResolver.openOutputStream(uri)?.use {
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        contentResolver.update(uri, values, null, null)
     }
 
     private fun teardownDisplay() {
@@ -302,7 +315,10 @@ class OverlayService : Service() {
         runCatching { projection?.stop() }
         projection = null
         boxes = emptyList()
-        main.post { esp?.invalidate() }
+        main.post {
+            esp?.boxes = emptyList()
+            esp?.invalidate()
+        }
     }
 
     private fun foreground(mediaProjection: Boolean) {
@@ -430,7 +446,7 @@ class OverlayService : Service() {
         box.addView(st)
 
         val pv = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(240, 135)
+            layoutParams = LinearLayout.LayoutParams(180, 320)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
         previewView = pv
@@ -447,7 +463,7 @@ class OverlayService : Service() {
             esp?.thickness = v.toFloat()
             esp?.invalidate()
         })
-        box.addView(slider("Мин. площадь", "minArea", 100, 5000, 400) { })
+        box.addView(slider("Мин. площадь", "minArea", 5, 1000, 20) { })
         box.addView(slider("H min", "hMin", 0, 180, 0) { })
         box.addView(slider("H max", "hMax", 0, 180, 180) { })
         box.addView(slider("S min", "sMin", 0, 255, 120) { })
