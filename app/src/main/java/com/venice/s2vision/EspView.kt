@@ -2,42 +2,52 @@ package com.venice.s2vision
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
-import android.os.SystemClock
 import android.view.View
 
-class EspView(ctx: Context) : View(ctx) {
+class EspView(context: Context) : View(context) {
+    var imgW: Int = 1
+    var imgH: Int = 1
+    var thickness: Float = 3f
+    var lines: Boolean = true
+    var color: Int = Color.GREEN
+    var boxes: List<Vision.Box> = emptyList()
 
-    var imgW = 1
-    var imgH = 1
-    var thickness = 3f
-    var lines = true
-    var color = 0xFF38E0A0.toInt()
-    var boxes: List<Pair<Vision.Box, Long>> = emptyList()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
 
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    init {
+        setWillNotDraw(false)
+    }
 
-    override fun onDraw(c: Canvas) {
-        if (width == 0 || height == 0) return
-        val sx = width.toFloat() / imgW
-        val sy = height.toFloat() / imgH
-        val now = SystemClock.elapsedRealtime()
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f || imgW <= 0 || imgH <= 0) return
 
-        stroke.strokeWidth = thickness
-        stroke.color = color
-        fill.color = color
+        val sx = vw / imgW
+        val sy = vh / imgH
+        paint.color = color
+        paint.strokeWidth = thickness
 
-        for ((b, t) in boxes) {
-            if (now - t > 600) continue
+        val cxScreen = vw / 2f
+        val cyScreen = vh / 2f
+
+        for (b in boxes) {
             val l = b.l * sx
+            val t = b.t * sy
             val r = b.r * sx
-            val top = b.t * sy
-            val bot = b.b * sy
-            c.drawRect(l, top, r, bot, stroke)
-            val cx = (l + r) / 2f
-            if (lines) c.drawLine(width / 2f, height.toFloat(), cx, bot, stroke)
-            c.drawCircle(cx, (top + bot) / 2f, 5f, fill)
+            val bt = b.b * sy
+            canvas.drawRect(l, t, r, bt, paint)
+            if (lines) {
+                val bcx = (l + r) / 2f
+                val bcy = (t + bt) / 2f
+                canvas.drawLine(bcx, bcy, cxScreen, cyScreen, paint)
+            }
         }
     }
 }
