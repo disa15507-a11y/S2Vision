@@ -164,13 +164,46 @@ class OverlayService : Service() {
         reader = r
         r.setOnImageAvailableListener({ onFrame(it) }, frameHandler)
 
-        display = p.createVirtualDisplay(
-            "s2v", imgW, imgH, m.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            r.surface, null, frameHandler
-        )
-        setStatus("vd=${display != null} ${imgW}x${imgH} surf=${r.surface.isValid}")
+        val vd = runCatching {
+            p.createVirtualDisplay(
+                "s2v", imgW, imgH, m.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                r.surface, null, frameHandler
+            )
+        }.onFailure {
+            setStatus("vd err: ${it.message}")
+        }.getOrNull()
 
+        display = vd
+        setStatus("vd=${vd != null} ${imgW}x${imgH} surf=${r.surface.isValid}")
+
+        main.post { esp?.let { it.imgW = imgW; it.imgH = imgH; it.invalidate() } }
+    }
+
+    private fun rebuildSurface() {
+        val d = display ?: return
+        val m = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(m)
+        val newW = m.widthPixels
+        val newH = m.heightPixels
+
+        runCatching {
+            reader?.setOnImageAvailableListener(null, null)
+            reader?.close()
+            val r = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2)
+            reader = r
+            imgW = newW
+            imgH = newH
+            r.setOnImageAvailableListener({ onFrame(it) }, frameHandler)
+            d.resize(newW, newH, m.densityDpi)
+            d.surface = r.surface
+        }.onFailure {
+            setStatus("resize err: ${it.message}")
+            return
+        }
+
+        setStatus("resize ${newW}x${newH}")
         main.post { esp?.let { it.imgW = imgW; it.imgH = imgH; it.invalidate() } }
     }
 
@@ -483,10 +516,9 @@ class OverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val p = projection ?: return
-        teardownDisplay()
-        boxes = emptyList()
-        buildDisplay(p)
+        if (projection != null && display != null) {
+            rebuildSurface()
+        }
     }
 
     override fun onDestroy() {
