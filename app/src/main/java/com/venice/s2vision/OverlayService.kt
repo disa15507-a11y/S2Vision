@@ -1,6 +1,7 @@
 package com.venice.s2vision
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -24,6 +25,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -32,6 +34,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import java.io.File
 
 class OverlayService : Service() {
 
@@ -40,6 +43,7 @@ class OverlayService : Service() {
         const val EXTRA_DATA = "data"
         private const val CH = "s2v"
         private const val NID = 0x52
+        private const val TAG = "S2V"
     }
 
     private lateinit var wm: WindowManager
@@ -64,7 +68,7 @@ class OverlayService : Service() {
     private var frames = 0L
     private var boxes: List<Pair<Vision.Box, Long>> = emptyList()
 
-    override fun onBind(i: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -72,30 +76,52 @@ class OverlayService : Service() {
         prefs = getSharedPreferences("cfg", MODE_PRIVATE)
 
         val ok = runCatching { System.loadLibrary("opencv_java4") }.isSuccess ||
-                runCatching { org.opencv.android.OpenCVLoader.initDebug() }.getOrDefault(false)
-        if (!ok) stopSelf()
+            runCatching { org.opencv.android.OpenCVLoader.initDebug() }.getOrDefault(false)
+        Log.d(TAG, "OpenCV init ok=$ok")
+        if (!ok) {
+            stopSelf()
+            return
+        }
 
         addEsp()
         addLogo()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val rc = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
-        val data = if (Build.VERSION.SDK_INT >= 33)
-            intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-        else
-            @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
-        if (projection == null && rc != -1 && data != null) startCapture(rc, data)
-        foreground()
+        val rc = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val data = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
+        }
+
+        if (rc == Activity.RESULT_OK && data != null) {
+            if (projection != null) stopCapture()
+            foreground(true)
+            startCapture(rc, data)
+        } else {
+            Log.w(TAG, "no projection data: rc=$rc data=$data")
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_STICKY
     }
 
-    // ---------- захват ----------
+    // -------- захват --------
 
     private fun startCapture(rc: Int, data: Intent) {
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val p = runCatching { mpm.getMediaProjection(rc, data) }.getOrNull() ?: return
+        val p = runCatching { mpm.getMediaProjection(rc, data) }
+            .onFailure { Log.e(TAG, "getMediaProjection failed", it) }
+            .getOrNull() ?: run {
+                stopSelf()
+                return
+            }
         projection = p
         p.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopCapture() }
@@ -110,6 +136,7 @@ class OverlayService : Service() {
         wm.defaultDisplay.getRealMetrics(m)
         imgW = m.widthPixels
         imgH = m.heightPixels
+        Log.d(TAG, "buildDisplay ${imgW}x${imgH} dpi=${m.densityDpi}")
 
         if (imgThread == null) {
             imgThread = HandlerThread("s2v-frames").also { it.start() }
@@ -145,12 +172,24 @@ class OverlayService : Service() {
                 prefs.getInt("sMin", 120),
                 prefs.getInt("vMin", 90)
             )
-            bmp.recycle()
             frames++
+
+            if (frames % 30L == 0L) {
+                Log.d(TAG, "frame=${bmp.width}x${bmp.height} boxes=${found.size} frames=$frames")
+                runCatching {
+                    val dir = getExternalFilesDir(null) ?: filesDir
+                    File(dir, "frame.png").outputStream().use {
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }.onFailure { Log.e(TAG, "dump frame failed", it) }
+            }
+
+            bmp.recycle()
 
             boxes = found.map { it to now }
             main.post { esp?.invalidate() }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.e(TAG, "onFrame error", t)
         } finally {
             img.close()
         }
@@ -159,11 +198,12 @@ class OverlayService : Service() {
     private fun toBitmap(img: Image): Bitmap {
         val plane = img.planes[0]
         val rowStride = plane.rowStride
-        val pixStride = plane.pixelStride
+        val pixelStride = plane.pixelStride
         val w = img.width
         val h = img.height
-        val padded = rowStride / pixStride
+        val padded = rowStride / pixelStride
         val raw = Bitmap.createBitmap(padded, h, Bitmap.Config.ARGB_8888)
+        plane.buffer.rewind()
         raw.copyPixelsFromBuffer(plane.buffer)
         if (padded == w) return raw
         val out = Bitmap.createBitmap(raw, 0, 0, w, h)
@@ -172,10 +212,10 @@ class OverlayService : Service() {
     }
 
     private fun teardownDisplay() {
-        reader?.setOnImageAvailableListener(null, null)
-        reader?.close()
+        runCatching { reader?.setOnImageAvailableListener(null, null) }
+        runCatching { reader?.close() }
         reader = null
-        display?.release()
+        runCatching { display?.release() }
         display = null
     }
 
@@ -183,33 +223,44 @@ class OverlayService : Service() {
         teardownDisplay()
         runCatching { projection?.stop() }
         projection = null
+        boxes = emptyList()
+        main.post { esp?.invalidate() }
     }
 
-    // ---------- нотификация ----------
+    // -------- нотификация --------
 
-    private fun foreground() {
+    private fun foreground(mediaProjection: Boolean) {
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(CH) == null) {
-                nm.createNotificationChannel(NotificationChannel(CH, "S2Vision", NotificationManager.IMPORTANCE_LOW))
+                nm.createNotificationChannel(
+                    NotificationChannel(CH, "S2Vision", NotificationManager.IMPORTANCE_LOW)
+                )
             }
         }
-        val n = (if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH) else Notification.Builder(this))
+
+        val n = (if (Build.VERSION.SDK_INT >= 26)
+            Notification.Builder(this, CH)
+        else
+            @Suppress("DEPRECATION") Notification.Builder(this))
             .setContentTitle("S2Vision")
             .setContentText("ESP активен")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= 29) {
-            val type = if (projection != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
-            if (runCatching { startForeground(NID, n, type) }.isFailure) startForeground(NID, n)
+        if (Build.VERSION.SDK_INT >= 29 && mediaProjection) {
+            runCatching {
+                startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            }.onFailure {
+                Log.e(TAG, "startForeground mediaProjection failed", it)
+            }
         } else {
             startForeground(NID, n)
         }
     }
 
-    // ---------- оверлеи ----------
+    // -------- оверлей --------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun addEsp() {
@@ -226,8 +277,8 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.START
@@ -306,11 +357,14 @@ class OverlayService : Service() {
             esp?.invalidate()
         })
         box.addView(slider("Мин. площадь", "minArea", 100, 5000, 400) { })
-        box.addView(slider("Оттенок", "hMax", 1, 180, 180) { })
+        box.addView(slider("H min", "hMin", 0, 180, 0) { })
+        box.addView(slider("H max", "hMax", 0, 180, 180) { })
+        box.addView(slider("S min", "sMin", 0, 255, 120) { })
+        box.addView(slider("V min", "vMin", 0, 255, 90) { })
 
         box.addView(TextView(this).apply {
             text = "Скрыть"
-            setTextColor(0xFFB8C4C0.toInt())
+            setTextColor(0xFFBB8C4C.toInt())
             textSize = 13f
             setPadding(0, 18, 0, 0)
             setOnClickListener { toggleMenu() }
@@ -319,7 +373,7 @@ class OverlayService : Service() {
         return box
     }
 
-    private fun toggle(title: String, key: String, def: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
+    private fun toggle(title: String, key: String, def: Boolean, onChanged: (Boolean) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -335,20 +389,20 @@ class OverlayService : Service() {
             isChecked = prefs.getBoolean(key, def)
             setOnCheckedChangeListener { _: CompoundButton, v: Boolean ->
                 prefs.edit().putBoolean(key, v).apply()
-                onChange(v)
+                onChanged(v)
             }
         })
         return row
     }
 
-    private fun slider(title: String, key: String, min: Int, max: Int, def: Int, onChange: (Int) -> Unit): LinearLayout {
+    private fun slider(title: String, key: String, min: Int, max: Int, def: Int, onChanged: (Int) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, 10, 0, 0)
         }
         val label = TextView(this).apply {
             text = "$title: ${prefs.getInt(key, def)}"
-            setTextColor(0xFFB8C4C0.toInt())
+            setTextColor(0xFFBB8C4C.toInt())
             textSize = 12f
         }
         row.addView(label)
@@ -360,7 +414,7 @@ class OverlayService : Service() {
                     val real = v + min
                     prefs.edit().putInt(key, real).apply()
                     label.text = "$title: $real"
-                    onChange(real)
+                    onChanged(real)
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -369,7 +423,7 @@ class OverlayService : Service() {
         return row
     }
 
-    // ---------- жизненный цикл ----------
+    // -------- жизненный цикл --------
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
