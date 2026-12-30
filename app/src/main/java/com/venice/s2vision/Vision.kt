@@ -18,20 +18,41 @@ object Vision {
     }
 
     private val rgba = Mat()
+    private val rgb = Mat()
     private val hsv = Mat()
     private val mask = Mat()
+    private val mask2 = Mat()
     private val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
 
     @Synchronized
     fun detect(bmp: Bitmap, minArea: Double, hMin: Int, hMax: Int, sMin: Int, vMin: Int): List<Box> {
         Utils.bitmapToMat(bmp, rgba)
-        Imgproc.cvtColor(rgba, hsv, Imgproc.COLOR_RGB2HSV)
-        Core.inRange(
-            hsv,
-            Scalar(hMin.toDouble(), sMin.toDouble(), vMin.toDouble()),
-            Scalar(hMax.toDouble(), 255.0, 255.0),
-            mask
-        )
+        Imgproc.cvtColor(rgba, rgb, Imgproc.COLOR_RGBA2RGB)
+        Imgproc.cvtColor(rgb, hsv, Imgproc.COLOR_RGB2HSV)
+
+        if (hMin <= hMax) {
+            Core.inRange(
+                hsv,
+                Scalar(hMin.toDouble(), sMin.toDouble(), vMin.toDouble()),
+                Scalar(hMax.toDouble(), 255.0, 255.0),
+                mask
+            )
+        } else {
+            Core.inRange(
+                hsv,
+                Scalar(0.0, sMin.toDouble(), vMin.toDouble()),
+                Scalar(hMax.toDouble(), 255.0, 255.0),
+                mask
+            )
+            Core.inRange(
+                hsv,
+                Scalar(hMin.toDouble(), sMin.toDouble(), vMin.toDouble()),
+                Scalar(180.0, 255.0, 255.0),
+                mask2
+            )
+            Core.bitwise_or(mask, mask2, mask)
+        }
+
         Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_CLOSE, kernel)
         Imgproc.morphologyEx(mask, mask, Imgproc.MORPH_OPEN, kernel)
 
