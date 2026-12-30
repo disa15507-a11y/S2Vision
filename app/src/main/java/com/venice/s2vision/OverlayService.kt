@@ -213,7 +213,7 @@ class OverlayService : Service() {
         val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
         try {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastFrame < prefs.getInt("interval", 33)) return
+            if (now - lastFrame < prefs.getInt("interval2", 33).toLong()) return
             lastFrame = now
 
             val bmp = toBitmap(img)
@@ -229,9 +229,7 @@ class OverlayService : Service() {
 
             if (now - lastPreview >= 120L || frames == 1L) {
                 lastPreview = now
-                val pw = 180
-                val ph = (pw * bmp.height / bmp.width).coerceAtLeast(1)
-                val preview = Bitmap.createScaledBitmap(bmp, pw, ph, true)
+                val preview = Bitmap.createScaledBitmap(bmp, 180, 180, true)
                 main.post { previewView?.setImageBitmap(preview) }
             }
 
@@ -239,11 +237,11 @@ class OverlayService : Service() {
             try {
                 found = Vision.detect(
                     bmp,
-                    prefs.getInt("minArea", 20).toDouble(),
-                    prefs.getInt("hMin", 0),
-                    prefs.getInt("hMax", 180),
-                    prefs.getInt("sMin", 120),
-                    prefs.getInt("vMin", 90)
+                    prefs.getInt("p2_minArea", 80).toDouble(),
+                    prefs.getInt("p2_hMin", 165),
+                    prefs.getInt("p2_hMax", 15),
+                    prefs.getInt("p2_sMin", 140),
+                    prefs.getInt("p2_vMin", 110)
                 )
             } catch (t: Throwable) {
                 setStatus("detect err: ${t.javaClass.simpleName}: ${t.message}")
@@ -446,7 +444,7 @@ class OverlayService : Service() {
         box.addView(st)
 
         val pv = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(180, 320)
+            layoutParams = LinearLayout.LayoutParams(180, 180)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
         previewView = pv
@@ -463,11 +461,11 @@ class OverlayService : Service() {
             esp?.thickness = v.toFloat()
             esp?.invalidate()
         })
-        box.addView(slider("Мин. площадь", "minArea", 5, 1000, 20) { })
-        box.addView(slider("H min", "hMin", 0, 180, 0) { })
-        box.addView(slider("H max", "hMax", 0, 180, 180) { })
-        box.addView(slider("S min", "sMin", 0, 255, 120) { })
-        box.addView(slider("V min", "vMin", 0, 255, 90) { })
+        box.addView(slider("Мин. площадь", "p2_minArea", 30, 1500, 80) { })
+        box.addView(slider("H min", "p2_hMin", 0, 180, 165) { })
+        box.addView(slider("H max", "p2_hMax", 0, 180, 15) { })
+        box.addView(slider("S min", "p2_sMin", 80, 255, 140) { })
+        box.addView(slider("V min", "p2_vMin", 80, 255, 110) { })
 
         box.addView(TextView(this).apply {
             text = "Скрыть"
