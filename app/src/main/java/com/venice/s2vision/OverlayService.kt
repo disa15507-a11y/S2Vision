@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -24,17 +25,18 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.CompoundButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
-import java.io.File
 
 class OverlayService : Service() {
 
@@ -52,6 +54,8 @@ class OverlayService : Service() {
     private var logo: LogoView? = null
     private var esp: EspView? = null
     private var menu: View? = null
+    private var statusView: TextView? = null
+    private var previewView: ImageView? = null
 
     private var imgW = 1
     private var imgH = 1
@@ -68,16 +72,19 @@ class OverlayService : Service() {
     private var frames = 0L
     private var boxes: List<Pair<Vision.Box, Long>> = emptyList()
 
+    @Volatile private var status: String = "start"
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        setStatus("onCreate")
 
         val ok = runCatching { System.loadLibrary("opencv_java4") }.isSuccess ||
             runCatching { org.opencv.android.OpenCVLoader.initDebug() }.getOrDefault(false)
-        Log.d(TAG, "OpenCV init ok=$ok")
+        setStatus("OpenCV=$ok")
         if (!ok) {
             stopSelf()
             return
@@ -87,8 +94,15 @@ class OverlayService : Service() {
         addLogo()
     }
 
+    private fun setStatus(s: String) {
+        status = s
+        Log.d(TAG, s)
+        main.post { statusView?.text = s }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            setStatus("intent=null")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -99,32 +113,36 @@ class OverlayService : Service() {
         } else {
             @Suppress("DEPRECATION") intent.getParcelableExtra(EXTRA_DATA)
         }
+        setStatus("rc=$rc data=${data != null}")
 
         if (rc == Activity.RESULT_OK && data != null) {
             if (projection != null) stopCapture()
             foreground(true)
             startCapture(rc, data)
         } else {
-            Log.w(TAG, "no projection data: rc=$rc data=$data")
+            setStatus("bad extras rc=$rc data=${data != null}")
             stopSelf()
             return START_NOT_STICKY
         }
         return START_STICKY
     }
 
-    // -------- захват --------
-
     private fun startCapture(rc: Int, data: Intent) {
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val p = runCatching { mpm.getMediaProjection(rc, data) }
-            .onFailure { Log.e(TAG, "getMediaProjection failed", it) }
-            .getOrNull() ?: run {
-                stopSelf()
-                return
-            }
+            .onFailure { setStatus("getMP err: ${it.message}") }
+            .getOrNull()
+        if (p == null) {
+            setStatus("projection=null")
+            stopSelf()
+            return
+        }
         projection = p
         p.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() { stopCapture() }
+            override fun onStop() {
+                setStatus("projection stopped")
+                stopCapture()
+            }
         }, main)
         buildDisplay(p)
     }
@@ -136,7 +154,6 @@ class OverlayService : Service() {
         wm.defaultDisplay.getRealMetrics(m)
         imgW = m.widthPixels
         imgH = m.heightPixels
-        Log.d(TAG, "buildDisplay ${imgW}x${imgH} dpi=${m.densityDpi}")
 
         if (imgThread == null) {
             imgThread = HandlerThread("s2v-frames").also { it.start() }
@@ -152,6 +169,7 @@ class OverlayService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             r.surface, null, frameHandler
         )
+        setStatus("vd=${display != null} ${imgW}x${imgH} surf=${r.surface.isValid}")
 
         main.post { esp?.let { it.imgW = imgW; it.imgH = imgH; it.invalidate() } }
     }
@@ -164,32 +182,38 @@ class OverlayService : Service() {
             lastFrame = now
 
             val bmp = toBitmap(img)
-            val found = Vision.detect(
-                bmp,
-                prefs.getInt("minArea", 400).toDouble(),
-                prefs.getInt("hMin", 0),
-                prefs.getInt("hMax", 180),
-                prefs.getInt("sMin", 120),
-                prefs.getInt("vMin", 90)
-            )
             frames++
 
-            if (frames % 30L == 0L) {
-                Log.d(TAG, "frame=${bmp.width}x${bmp.height} boxes=${found.size} frames=$frames")
-                runCatching {
-                    val dir = getExternalFilesDir(null) ?: filesDir
-                    File(dir, "frame.png").outputStream().use {
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
-                    }
-                }.onFailure { Log.e(TAG, "dump frame failed", it) }
+            if (frames == 1L || frames % 60L == 0L) {
+                val preview = Bitmap.createScaledBitmap(bmp, 240, 135, true)
+                saveFrame(bmp)
+                main.post { previewView?.setImageBitmap(preview) }
             }
 
-            bmp.recycle()
+            var found: List<Vision.Box> = emptyList()
+            try {
+                found = Vision.detect(
+                    bmp,
+                    prefs.getInt("minArea", 400).toDouble(),
+                    prefs.getInt("hMin", 0),
+                    prefs.getInt("hMax", 180),
+                    prefs.getInt("sMin", 120),
+                    prefs.getInt("vMin", 90)
+                )
+            } catch (t: Throwable) {
+                setStatus("detect err: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                bmp.recycle()
+            }
+
+            if (frames <= 3L || frames % 60L == 0L) {
+                setStatus("frame=$frames ${img.width}x${img.height} boxes=${found.size}")
+            }
 
             boxes = found.map { it to now }
             main.post { esp?.invalidate() }
         } catch (t: Throwable) {
-            Log.e(TAG, "onFrame error", t)
+            setStatus("frame err: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             img.close()
         }
@@ -202,13 +226,34 @@ class OverlayService : Service() {
         val w = img.width
         val h = img.height
         val padded = rowStride / pixelStride
+        val buf = plane.buffer
+        buf.rewind()
         val raw = Bitmap.createBitmap(padded, h, Bitmap.Config.ARGB_8888)
-        plane.buffer.rewind()
-        raw.copyPixelsFromBuffer(plane.buffer)
+        raw.copyPixelsFromBuffer(buf)
         if (padded == w) return raw
         val out = Bitmap.createBitmap(raw, 0, 0, w, h)
         raw.recycle()
         return out
+    }
+
+    private fun saveFrame(bmp: Bitmap) {
+        if (Build.VERSION.SDK_INT < 29) return
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "frame.png")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/S2Vision")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return
+            contentResolver.openOutputStream(uri)?.use {
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+        }.onFailure { Log.e(TAG, "saveFrame err", it) }
     }
 
     private fun teardownDisplay() {
@@ -226,8 +271,6 @@ class OverlayService : Service() {
         boxes = emptyList()
         main.post { esp?.invalidate() }
     }
-
-    // -------- нотификация --------
 
     private fun foreground(mediaProjection: Boolean) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -252,15 +295,11 @@ class OverlayService : Service() {
         if (Build.VERSION.SDK_INT >= 29 && mediaProjection) {
             runCatching {
                 startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-            }.onFailure {
-                Log.e(TAG, "startForeground mediaProjection failed", it)
-            }
+            }.onFailure { setStatus("fg err: ${it.message}") }
         } else {
             startForeground(NID, n)
         }
     }
-
-    // -------- оверлей --------
 
     @SuppressLint("ClickableViewAccessibility")
     private fun addEsp() {
@@ -312,6 +351,8 @@ class OverlayService : Service() {
         if (cur != null) {
             runCatching { wm.removeView(cur) }
             menu = null
+            statusView = null
+            previewView = null
             return
         }
         val v = buildMenu()
@@ -344,6 +385,23 @@ class OverlayService : Service() {
             textSize = 16f
             setPadding(0, 0, 0, 14)
         })
+
+        val st = TextView(this).apply {
+            text = status
+            setTextColor(0xFFBB8C4C.toInt())
+            textSize = 11f
+            setPadding(0, 0, 0, 10)
+            maxLines = 3
+        }
+        statusView = st
+        box.addView(st)
+
+        val pv = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(240, 135)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        previewView = pv
+        box.addView(pv)
 
         box.addView(toggle("ESP", "espOn", true) { on ->
             esp?.visibility = if (on) View.VISIBLE else View.GONE
@@ -423,8 +481,6 @@ class OverlayService : Service() {
         return row
     }
 
-    // -------- жизненный цикл --------
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val p = projection ?: return
@@ -444,6 +500,8 @@ class OverlayService : Service() {
         esp = null
         logo = null
         menu = null
+        statusView = null
+        previewView = null
         super.onDestroy()
     }
 }
